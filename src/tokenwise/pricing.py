@@ -1,7 +1,7 @@
 """
 Anthropic model pricing — last verified 2026-11-27.
 Prices are per 1 million tokens (USD), first-party API rates.
-Cache writes use the 5-minute TTL rate (1.25x input).
+Cache writes: 5-minute TTL at 1.25x input (the `cw` column), 1-hour TTL at 2x input.
 Source: https://www.anthropic.com/pricing
 Run `tokenwise update-prices` stub when Anthropic updates their page.
 """
@@ -21,6 +21,11 @@ class ModelPrice:
     # Some models charge a higher rate once a request's prompt exceeds a size.
     long_context_threshold: int | None = None
     long_context: ModelPrice | None = None
+
+    @property
+    def cache_write_1h(self) -> float:
+        """$/MTok for a prompt cache write with the 1-hour TTL (2x base input)."""
+        return self.input * 2
 
 
 def _p(i: float, o: float, cw: float, cr: float) -> ModelPrice:
@@ -104,14 +109,22 @@ def compute_cost(
     output_tokens: int,
     cache_write_tokens: int,
     cache_read_tokens: int,
+    cache_write_1h_tokens: int = 0,
 ) -> float:
+    """Cost in USD.
+
+    ``cache_write_tokens`` is the total of all cache writes; ``cache_write_1h_tokens``
+    is the part of it written with the 1-hour TTL (billed at 2x input instead of 1.25x).
+    """
     p = get_price(model)
+    write_1h = min(max(0, cache_write_1h_tokens), cache_write_tokens)
     prompt_tokens = input_tokens + cache_write_tokens + cache_read_tokens
     if p.long_context and p.long_context_threshold and prompt_tokens > p.long_context_threshold:
         p = p.long_context
     return (
         input_tokens * p.input / _MTok
         + output_tokens * p.output / _MTok
-        + cache_write_tokens * p.cache_write / _MTok
+        + (cache_write_tokens - write_1h) * p.cache_write / _MTok
+        + write_1h * p.cache_write_1h / _MTok
         + cache_read_tokens * p.cache_read / _MTok
     )

@@ -193,3 +193,32 @@ def test_compute_cost_long_context_counts_cached_prompt():
     # 10k fresh + 200k cache read = 210k prompt -> long-context rate
     cost = compute_cost("claude-haiku-5-5", 10_000, 0, 0, 200_000)
     assert abs(cost - (10_000 * 0.50 + 200_000 * 0.05) / _MTok) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Cache write TTLs
+# ---------------------------------------------------------------------------
+
+
+def test_compute_cost_1h_cache_write_billed_at_2x_input():
+    cost = compute_cost("claude-opus-5-5", 0, 0, _MTok, 0, cache_write_1h_tokens=_MTok)
+    assert abs(cost - 8.00) < 1e-9  # 2 x $4 input
+
+
+def test_compute_cost_mixed_cache_write_ttls():
+    # 3M written: 1M at 5-minute TTL ($5), 2M at 1-hour TTL (2 x $8)
+    cost = compute_cost("claude-opus-5-5", 0, 0, 3 * _MTok, 0, cache_write_1h_tokens=2 * _MTok)
+    assert abs(cost - 21.00) < 1e-9
+
+
+def test_compute_cost_1h_tokens_clamped_to_total_writes():
+    cost = compute_cost("claude-opus-5-5", 0, 0, _MTok, 0, cache_write_1h_tokens=5 * _MTok)
+    assert abs(cost - 8.00) < 1e-9
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [("claude-opus-5-5", 8.00), ("claude-sonnet-5-5", 4.00), ("claude-fable-5-2", 16.00)],
+)
+def test_cache_write_1h_matches_published_rates(model, expected):
+    assert get_price(model).cache_write_1h == expected

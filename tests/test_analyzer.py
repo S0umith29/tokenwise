@@ -413,3 +413,26 @@ def test_session_spanning_midnight_split_across_days():
     assert day2.total_tokens == 2_000_000
     assert abs(day2.total_cost_usd - 6.0) < 1e-9
     assert day2.by_project["slug"].input_tokens == 2_000_000
+
+
+def test_session_cost_uses_1h_cache_write_rate():
+    from tokenwise.parser import AssistantTurn, TokenUsage
+
+    session = Session(
+        session_id="s",
+        project_slug="slug",
+        turns=[
+            AssistantTurn(
+                uuid="u",
+                message_id="m",
+                session_id="s",
+                project_slug="slug",
+                timestamp=datetime.fromisoformat("2026-04-15T10:00:00+00:00"),
+                model="claude-opus-5-5",
+                usage=TokenUsage(
+                    cache_creation_input_tokens=1_000_000, cache_write_1h_tokens=1_000_000
+                ),
+            )
+        ],
+    )
+    assert abs(analyze([session]).total_cost_usd - 8.00) < 1e-9

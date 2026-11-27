@@ -15,8 +15,11 @@ CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
 class TokenUsage(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
-    cache_creation_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0  # all cache writes (5-minute + 1-hour)
     cache_read_input_tokens: int = 0
+    # Portion of cache_creation_input_tokens written with the 1-hour TTL, which
+    # is billed at a higher rate than the default 5-minute TTL.
+    cache_write_1h_tokens: int = 0
 
 
 class AssistantTurn(BaseModel):
@@ -125,6 +128,14 @@ def parse_session(jsonl_path: Path, project_slug: str) -> Session:
             if input_tok == output_tok == cache_create == cache_read == 0:
                 continue
 
+            breakdown = raw_usage.get("cache_creation")
+            write_1h = 0
+            if isinstance(breakdown, dict):
+                write_1h = breakdown.get("ephemeral_1h_input_tokens", 0) or 0
+                if not isinstance(write_1h, int):
+                    write_1h = 0
+            write_1h = min(max(0, write_1h), cache_create)
+
             ts_str = record.get("timestamp", "")
             try:
                 ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
@@ -147,6 +158,7 @@ def parse_session(jsonl_path: Path, project_slug: str) -> Session:
                     output_tokens=output_tok,
                     cache_creation_input_tokens=cache_create,
                     cache_read_input_tokens=cache_read,
+                    cache_write_1h_tokens=write_1h,
                 ),
             )
             session.turns.append(turn)

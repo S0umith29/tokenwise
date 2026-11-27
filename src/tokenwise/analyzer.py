@@ -124,6 +124,7 @@ def _session_to_stats(session: Session) -> SessionStats:
             u.output_tokens,
             u.cache_creation_input_tokens,
             u.cache_read_input_tokens,
+            cache_write_1h_tokens=u.cache_write_1h_tokens,
         )
 
     return SessionStats(

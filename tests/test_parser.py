@@ -306,3 +306,39 @@ def test_turn_with_unparseable_timestamp_is_skipped(tmp_path):
     path = _write_jsonl(tmp_path, "proj", lines)
     session = parse_session(path, "proj")
     assert [t.message_id for t in session.turns] == ["msg_2"]
+
+
+def _with_cache_creation(breakdown) -> dict:
+    rec = _asst("msg_1", "2026-04-15T10:00:05Z")
+    usage = rec["message"]["usage"]
+    usage["cache_creation_input_tokens"] = 3000
+    if breakdown is not None:
+        usage["cache_creation"] = breakdown
+    return rec
+
+
+def test_parses_1h_cache_write_breakdown(tmp_path):
+    rec = _with_cache_creation(
+        {"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 2000}
+    )
+    session = parse_session(_write_jsonl(tmp_path, "proj", [rec]), "proj")
+    usage = session.turns[0].usage
+    assert usage.cache_creation_input_tokens == 3000
+    assert usage.cache_write_1h_tokens == 2000
+
+
+@pytest.mark.parametrize(
+    "breakdown",
+    [None, "garbage", {"ephemeral_1h_input_tokens": -5}, {"ephemeral_1h_input_tokens": "x"}],
+)
+def test_missing_or_bad_breakdown_treated_as_5m(tmp_path, breakdown):
+    session = parse_session(
+        _write_jsonl(tmp_path, "proj", [_with_cache_creation(breakdown)]), "proj"
+    )
+    assert session.turns[0].usage.cache_write_1h_tokens == 0
+
+
+def test_1h_cache_writes_never_exceed_total(tmp_path):
+    rec = _with_cache_creation({"ephemeral_1h_input_tokens": 999_999})
+    session = parse_session(_write_jsonl(tmp_path, "proj", [rec]), "proj")
+    assert session.turns[0].usage.cache_write_1h_tokens == 3000
