@@ -44,7 +44,8 @@ def _sparkline(values: list[float], width: int = 8) -> str:
     return "".join(bars[int(v / hi * 8)] for v in values[-width:])
 
 
-def build_summary_panel(result: AnalysisResult, label: str = "All Time") -> Panel:
+def build_summary_panel(result: AnalysisResult) -> Panel:
+    """Today / This Week / All Time totals. Pass the *unfiltered* result."""
     today = date.today()
     today_result = filter_by_date_range(result, today, today)
     week_start = today - timedelta(days=6)
@@ -152,7 +153,7 @@ def build_waste_table(sessions: list[SessionStats], n: int = 10) -> Table:
         ratio = s.waste_ratio
         ratio_str = f"{ratio:.0f}x"
         color = _HOT_COLOR if ratio > 100 else _WARN_COLOR if ratio > 30 else "white"
-        date_str = s.start_time.strftime("%b %d") if s.start_time else "—"
+        date_str = s.start_time.astimezone().strftime("%b %d") if s.start_time else "—"
         table.add_row(
             escape(s.project_name),
             date_str,

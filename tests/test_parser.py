@@ -218,3 +218,91 @@ def test_malformed_lines_skipped(tmp_path):
 
     session = parse_session(path, "-Users-test-bad")
     assert len(session.turns) == 1
+
+
+# ---------------------------------------------------------------------------
+# De-duplication, subagent logs, bad timestamps
+# ---------------------------------------------------------------------------
+
+
+def _asst(msg_id: str, ts: str, out: int = 200, model: str = "claude-sonnet-4-6") -> dict:
+    return {
+        "type": "assistant",
+        "uuid": f"uuid-{msg_id}-{ts}-{out}",
+        "timestamp": ts,
+        "message": {
+            "id": msg_id,
+            "role": "assistant",
+            "model": model,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": out,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 1000,
+            },
+        },
+    }
+
+
+def _write(path: Path, lines: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(o) + "\n" for o in lines))
+
+
+def test_repeated_lines_for_one_message_counted_once(tmp_path):
+    # Claude Code logs one line per content block, each with the same usage.
+    lines = [_asst("msg_1", "2026-04-15T10:00:05Z")] * 3
+    path = _write_jsonl(tmp_path, "proj", lines)
+    session = parse_session(path, "proj")
+    assert len(session.turns) == 1
+    assert session.total_output == 200
+
+
+def test_duplicate_keeps_most_complete_usage(tmp_path):
+    lines = [
+        _asst("msg_1", "2026-04-15T10:00:05Z", out=5),
+        _asst("msg_1", "2026-04-15T10:00:06Z", out=200),
+    ]
+    path = _write_jsonl(tmp_path, "proj", lines)
+    session = parse_session(path, "proj")
+    assert len(session.turns) == 1
+    assert session.total_output == 200
+
+
+def test_message_copied_into_resumed_session_counted_once(tmp_path):
+    proj = tmp_path / "proj"
+    # "new" sorts before "old", so ownership can't come from file order.
+    _write(
+        proj / "old.jsonl",
+        [_asst("msg_0", "2026-04-15T09:00:00Z"), _asst("msg_1", "2026-04-15T10:00:05Z")],
+    )
+    # Resumed session: copies msg_1 with its original timestamp, then continues.
+    _write(
+        proj / "new.jsonl",
+        [_asst("msg_1", "2026-04-15T10:00:05Z"), _asst("msg_2", "2026-04-16T09:00:00Z")],
+    )
+    sessions = {s.session_id: s for s in parse_all_sessions(tmp_path)}
+    assert sum(len(s.turns) for s in sessions.values()) == 3
+    assert [t.message_id for t in sessions["old"].turns] == ["msg_0", "msg_1"]
+    assert [t.message_id for t in sessions["new"].turns] == ["msg_2"]
+
+
+def test_subagent_logs_are_included_in_parent_session(tmp_path):
+    proj = tmp_path / "proj"
+    _write(proj / "sess.jsonl", [_asst("msg_1", "2026-04-15T10:00:05Z")])
+    _write(
+        proj / "sess" / "subagents" / "agent-abc.jsonl",
+        [_asst("msg_sub", "2026-04-15T10:01:00Z")],
+    )
+    sessions = parse_all_sessions(tmp_path)
+    assert len(sessions) == 1
+    assert sessions[0].session_id == "sess"
+    assert {t.message_id for t in sessions[0].turns} == {"msg_1", "msg_sub"}
+    assert all(t.session_id == "sess" for t in sessions[0].turns)
+
+
+def test_turn_with_unparseable_timestamp_is_skipped(tmp_path):
+    lines = [_asst("msg_1", "not-a-date"), _asst("msg_2", "2026-04-15T10:00:05Z")]
+    path = _write_jsonl(tmp_path, "proj", lines)
+    session = parse_session(path, "proj")
+    assert [t.message_id for t in session.turns] == ["msg_2"]

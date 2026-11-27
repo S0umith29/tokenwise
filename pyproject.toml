@@ -36,8 +36,8 @@ dev = [
 tokenwise = "tokenwise.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/sowmithkuppa/tokenwise"
-"Bug Tracker" = "https://github.com/sowmithkuppa/tokenwise/issues"
+Homepage = "https://github.com/S0umith29/tokenwise"
+"Bug Tracker" = "https://github.com/S0umith29/tokenwise/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tokenwise"]

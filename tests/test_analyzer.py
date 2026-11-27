@@ -112,7 +112,8 @@ def test_session_stats_waste_ratio_zero_output():
         cost_usd=0.0,
         turns=0,
     )
-    assert stats.waste_ratio == 0.0
+    # Context sent with nothing produced back is the most wasteful case.
+    assert stats.waste_ratio == 1000.0
 
 
 # ---------------------------------------------------------------------------
@@ -355,3 +356,60 @@ def test_top_wasteful_sessions_empty():
         all_sessions=[], by_project={}, by_day={}, total_cost_usd=0.0, total_tokens=0
     )
     assert top_wasteful_sessions(result) == []
+
+
+# ---------------------------------------------------------------------------
+# Per-turn pricing and per-day splitting
+# ---------------------------------------------------------------------------
+
+
+def _turn_session(turns: list[tuple[str, str, int]]) -> Session:
+    """turns: (iso timestamp, model, input tokens)."""
+    from tokenwise.parser import AssistantTurn, TokenUsage
+
+    return Session(
+        session_id="s",
+        project_slug="slug",
+        turns=[
+            AssistantTurn(
+                uuid=f"u{i}",
+                message_id=f"m{i}",
+                session_id="s",
+                project_slug="slug",
+                timestamp=datetime.fromisoformat(ts),
+                model=model,
+                usage=TokenUsage(input_tokens=n),
+            )
+            for i, (ts, model, n) in enumerate(turns)
+        ],
+    )
+
+
+def test_mixed_model_session_priced_per_turn():
+    session = _turn_session(
+        [
+            ("2026-04-15T10:00:00+00:00", "claude-opus-5-5", 1_000_000),
+            ("2026-04-15T10:01:00+00:00", "claude-haiku-4-5", 1_000_000),
+            ("2026-04-15T10:02:00+00:00", "claude-haiku-4-5", 1_000_000),
+        ]
+    )
+    result = analyze([session])
+    # Opus $4 + Haiku $1 + Haiku $1 — not 3 x Haiku (the primary model).
+    assert abs(result.total_cost_usd - 6.0) < 1e-9
+
+
+def test_session_spanning_midnight_split_across_days():
+    # Naive datetimes .astimezone() -> local wall-clock time, DST-correct.
+    late = datetime(2026, 4, 15, 23, 30).astimezone().isoformat()
+    early = datetime(2026, 4, 16, 0, 30).astimezone().isoformat()
+    session = _turn_session(
+        [(late, "claude-sonnet-4-6", 1_000_000), (early, "claude-sonnet-4-6", 2_000_000)]
+    )
+    result = analyze([session])
+    assert result.by_day[date(2026, 4, 15)].input_tokens == 1_000_000
+    assert result.by_day[date(2026, 4, 16)].input_tokens == 2_000_000
+
+    day2 = filter_by_date_range(result, date(2026, 4, 16), date(2026, 4, 16))
+    assert day2.total_tokens == 2_000_000
+    assert abs(day2.total_cost_usd - 6.0) < 1e-9
+    assert day2.by_project["slug"].input_tokens == 2_000_000

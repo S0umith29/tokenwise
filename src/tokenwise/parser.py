@@ -21,6 +21,7 @@ class TokenUsage(BaseModel):
 
 class AssistantTurn(BaseModel):
     uuid: str
+    message_id: str = ""  # Anthropic message id; the same message is often logged many times
     session_id: str
     project_slug: str
     timestamp: datetime
@@ -128,10 +129,15 @@ def parse_session(jsonl_path: Path, project_slug: str) -> Session:
             try:
                 ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
             except (ValueError, AttributeError):
-                ts = datetime.now(tz=timezone.utc)
+                # Without a timestamp we can't place the turn on a day; skip it
+                # rather than silently counting it as "now".
+                continue
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
 
             turn = AssistantTurn(
                 uuid=record.get("uuid", ""),
+                message_id=str(msg.get("id") or ""),
                 session_id=session_id,
                 project_slug=project_slug,
                 timestamp=ts,
@@ -145,7 +151,40 @@ def parse_session(jsonl_path: Path, project_slug: str) -> Session:
             )
             session.turns.append(turn)
 
+    session.turns = _dedupe_turns(session.turns)
     return session
+
+
+def _turn_size(turn: AssistantTurn) -> tuple[int, int]:
+    u = turn.usage
+    return (
+        u.output_tokens,
+        u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens,
+    )
+
+
+def _dedupe_turns(turns: list[AssistantTurn]) -> list[AssistantTurn]:
+    """Collapse repeated log entries for the same API message.
+
+    Claude Code writes one log line per content block of a response, each
+    carrying the same ``usage``. Counting every line inflates totals many times
+    over. Keep one turn per message id (the one with the most complete usage);
+    turns without an id are kept as-is.
+    """
+    best: dict[str, AssistantTurn] = {}
+    out: list[AssistantTurn] = []
+    for t in turns:
+        if not t.message_id:
+            out.append(t)
+            continue
+        prev = best.get(t.message_id)
+        if prev is None:
+            best[t.message_id] = t
+            out.append(t)
+        elif _turn_size(t) > _turn_size(prev):
+            best[t.message_id] = t
+            out[out.index(prev)] = t
+    return out
 
 
 def parse_all_sessions(projects_dir: Path | None = None) -> list[Session]:
@@ -153,14 +192,78 @@ def parse_all_sessions(projects_dir: Path | None = None) -> list[Session]:
     if not root.exists():
         return []
 
-    sessions: list[Session] = []
+    sessions: dict[tuple[str, str], Session] = {}
     for project_dir in sorted(root.iterdir()):
         if not project_dir.is_dir():
             continue
         slug = project_dir.name
-        for jsonl_file in sorted(project_dir.glob("*.jsonl")):
-            session = parse_session(jsonl_file, slug)
-            if session.turns:  # skip empty sessions
-                sessions.append(session)
+        # Top-level files are sessions; nested files (e.g.
+        # <session-id>/subagents/agent-*.jsonl) are subagent runs that belong
+        # to the parent session and are billed just the same.
+        for jsonl_file in sorted(project_dir.rglob("*.jsonl")):
+            rel = jsonl_file.relative_to(project_dir)
+            session_id = rel.parts[0] if len(rel.parts) > 1 else jsonl_file.stem
+            part = parse_session(jsonl_file, slug)
+            key = (slug, session_id)
+            session = sessions.get(key)
+            if session is None:
+                session = Session(session_id=session_id, project_slug=slug)
+                sessions[key] = session
+            if part.project_path and not session.project_path:
+                session.project_path = part.project_path
+            for t in part.turns:
+                t.session_id = session_id
+            session.turns.extend(part.turns)
 
-    return sessions
+    return _dedupe_across_sessions([s for s in sessions.values() if s.turns])
+
+
+def _dedupe_across_sessions(sessions: list[Session]) -> list[Session]:
+    """Count each API message once across all sessions.
+
+    Resumed or forked sessions copy earlier history into a new log file, so the
+    same message id can appear in several files. The copy with the earliest
+    timestamp owns the message (ties go to the session that started earlier,
+    i.e. the original); usage is taken from the most complete copy.
+    """
+    started = {id(s): min(t.timestamp for t in s.turns) for s in sessions}
+    owner: dict[str, tuple[Session, AssistantTurn]] = {}
+    for session in sessions:
+        for t in session.turns:
+            if not t.message_id:
+                continue
+            cur = owner.get(t.message_id)
+            if cur is None:
+                owner[t.message_id] = (session, t)
+                continue
+            cur_session, cur_turn = cur
+            newer_is_original = (t.timestamp, started[id(session)]) < (
+                cur_turn.timestamp,
+                started[id(cur_session)],
+            )
+            keep_session = session if newer_is_original else cur_session
+            keep_turn = t if _turn_size(t) > _turn_size(cur_turn) else cur_turn
+            if keep_turn.session_id != keep_session.session_id:
+                keep_turn = keep_turn.model_copy(
+                    update={
+                        "session_id": keep_session.session_id,
+                        "project_slug": keep_session.project_slug,
+                        "timestamp": min(t.timestamp, cur_turn.timestamp),
+                    }
+                )
+            owner[t.message_id] = (keep_session, keep_turn)
+
+    kept: dict[int, list[AssistantTurn]] = {id(s): [] for s in sessions}
+    for s in sessions:
+        for t in s.turns:
+            if not t.message_id:
+                kept[id(s)].append(t)
+    for s, t in owner.values():
+        kept[id(s)].append(t)
+
+    result: list[Session] = []
+    for s in sessions:
+        turns = sorted(kept[id(s)], key=lambda t: t.timestamp)
+        if turns:
+            result.append(s.model_copy(update={"turns": turns}))
+    return result

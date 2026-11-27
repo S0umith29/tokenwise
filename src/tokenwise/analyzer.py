@@ -1,10 +1,25 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from dataclasses import dataclass, field
+from datetime import date, datetime
 
 from .parser import Session
 from .pricing import compute_cost
+
+
+def local_date(ts: datetime) -> date:
+    """Calendar day of ``ts`` in the user's local timezone (matches date.today())."""
+    return ts.astimezone().date()
+
+
+@dataclass
+class DayUsage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
+    cost_usd: float = 0.0
+    turns: int = 0
 
 
 @dataclass
@@ -20,6 +35,9 @@ class SessionStats:
     cache_read_tokens: int
     cost_usd: float
     turns: int
+    # Usage split by the local calendar day each turn happened on. A session
+    # that runs past midnight counts toward both days.
+    daily: dict[date, DayUsage] = field(default_factory=dict)
 
     @property
     def total_tokens(self) -> int:
@@ -33,9 +51,10 @@ class SessionStats:
     @property
     def waste_ratio(self) -> float:
         """High ratio = lots of context for little output (potentially wasteful)."""
-        if self.output_tokens == 0:
+        context = self.input_tokens + self.cache_read_tokens
+        if context == 0:
             return 0.0
-        return (self.input_tokens + self.cache_read_tokens) / max(self.output_tokens, 1)
+        return context / max(self.output_tokens, 1)
 
 
 @dataclass
@@ -89,39 +108,63 @@ class AnalysisResult:
 
 
 def _session_to_stats(session: Session) -> SessionStats:
-    model = session.primary_model
-    cost = compute_cost(
-        model,
-        session.total_input,
-        session.total_output,
-        session.total_cache_write,
-        session.total_cache_read,
-    )
+    daily: dict[date, DayUsage] = {}
+    for t in session.turns:
+        u = t.usage
+        d = daily.setdefault(local_date(t.timestamp), DayUsage())
+        d.input_tokens += u.input_tokens
+        d.output_tokens += u.output_tokens
+        d.cache_write_tokens += u.cache_creation_input_tokens
+        d.cache_read_tokens += u.cache_read_input_tokens
+        d.turns += 1
+        # Price each turn at its own model: sessions can switch models.
+        d.cost_usd += compute_cost(
+            t.model,
+            u.input_tokens,
+            u.output_tokens,
+            u.cache_creation_input_tokens,
+            u.cache_read_input_tokens,
+        )
+
     return SessionStats(
         session_id=session.session_id,
         project_slug=session.project_slug,
         project_name=session.project_name,
-        model=model,
+        model=session.primary_model,
         start_time=session.start_time,
         input_tokens=session.total_input,
         output_tokens=session.total_output,
         cache_write_tokens=session.total_cache_write,
         cache_read_tokens=session.total_cache_read,
-        cost_usd=cost,
+        cost_usd=sum(d.cost_usd for d in daily.values()),
         turns=len(session.turns),
+        daily=daily,
     )
 
 
-def analyze(sessions: list[Session]) -> AnalysisResult:
-    all_stats: list[SessionStats] = []
+def _session_days(stats: SessionStats) -> dict[date, DayUsage]:
+    """Per-day usage, falling back to the start day for stats built without it."""
+    if stats.daily:
+        return stats.daily
+    if stats.start_time is None:
+        return {}
+    return {
+        local_date(stats.start_time): DayUsage(
+            input_tokens=stats.input_tokens,
+            output_tokens=stats.output_tokens,
+            cache_write_tokens=stats.cache_write_tokens,
+            cache_read_tokens=stats.cache_read_tokens,
+            cost_usd=stats.cost_usd,
+            turns=stats.turns,
+        )
+    }
+
+
+def _aggregate(all_stats: list[SessionStats]) -> AnalysisResult:
     by_project: dict[str, ProjectStats] = {}
     by_day: dict[date, DailySummary] = {}
 
-    for session in sessions:
-        stats = _session_to_stats(session)
-        all_stats.append(stats)
-
-        # Per-project
+    for stats in all_stats:
         key = stats.project_slug
         if key not in by_project:
             by_project[key] = ProjectStats(
@@ -136,28 +179,50 @@ def analyze(sessions: list[Session]) -> AnalysisResult:
         p.cache_read_tokens += stats.cache_read_tokens
         p.cost_usd += stats.cost_usd
 
-        # Per-day
-        if stats.start_time:
-            day = stats.start_time.astimezone(timezone.utc).date()
+        for day, u in _session_days(stats).items():
             if day not in by_day:
                 by_day[day] = DailySummary(date=day)
             d = by_day[day]
             d.sessions += 1
-            d.input_tokens += stats.input_tokens
-            d.output_tokens += stats.output_tokens
-            d.cache_write_tokens += stats.cache_write_tokens
-            d.cache_read_tokens += stats.cache_read_tokens
-            d.cost_usd += stats.cost_usd
-
-    total_cost = sum(s.cost_usd for s in all_stats)
-    total_tokens = sum(s.total_tokens for s in all_stats)
+            d.input_tokens += u.input_tokens
+            d.output_tokens += u.output_tokens
+            d.cache_write_tokens += u.cache_write_tokens
+            d.cache_read_tokens += u.cache_read_tokens
+            d.cost_usd += u.cost_usd
 
     return AnalysisResult(
         all_sessions=all_stats,
         by_project=by_project,
         by_day=by_day,
-        total_cost_usd=total_cost,
-        total_tokens=total_tokens,
+        total_cost_usd=sum(s.cost_usd for s in all_stats),
+        total_tokens=sum(s.total_tokens for s in all_stats),
+    )
+
+
+def analyze(sessions: list[Session]) -> AnalysisResult:
+    return _aggregate([_session_to_stats(s) for s in sessions])
+
+
+def _clip_session(stats: SessionStats, start: date, end: date) -> SessionStats | None:
+    """Return ``stats`` restricted to the days in [start, end], or None if none."""
+    days = {d: u for d, u in _session_days(stats).items() if start <= d <= end}
+    if not days:
+        return None
+    if days == stats.daily:
+        return stats
+    return SessionStats(
+        session_id=stats.session_id,
+        project_slug=stats.project_slug,
+        project_name=stats.project_name,
+        model=stats.model,
+        start_time=stats.start_time,
+        input_tokens=sum(u.input_tokens for u in days.values()),
+        output_tokens=sum(u.output_tokens for u in days.values()),
+        cache_write_tokens=sum(u.cache_write_tokens for u in days.values()),
+        cache_read_tokens=sum(u.cache_read_tokens for u in days.values()),
+        cost_usd=sum(u.cost_usd for u in days.values()),
+        turns=sum(u.turns for u in days.values()),
+        daily=days,
     )
 
 
@@ -166,50 +231,9 @@ def filter_by_date_range(
     start: date,
     end: date,
 ) -> AnalysisResult:
-    filtered = [
-        s
-        for s in result.all_sessions
-        if s.start_time and start <= s.start_time.astimezone(timezone.utc).date() <= end
-    ]
-
-    # Re-aggregate from filtered sessions
-    by_project: dict[str, ProjectStats] = {}
-    by_day: dict[date, DailySummary] = {}
-
-    for stats in filtered:
-        key = stats.project_slug
-        if key not in by_project:
-            by_project[key] = ProjectStats(
-                project_name=stats.project_name,
-                project_slug=stats.project_slug,
-            )
-        p = by_project[key]
-        p.sessions += 1
-        p.input_tokens += stats.input_tokens
-        p.output_tokens += stats.output_tokens
-        p.cache_write_tokens += stats.cache_write_tokens
-        p.cache_read_tokens += stats.cache_read_tokens
-        p.cost_usd += stats.cost_usd
-
-        if stats.start_time:
-            day = stats.start_time.astimezone(timezone.utc).date()
-            if day not in by_day:
-                by_day[day] = DailySummary(date=day)
-            d = by_day[day]
-            d.sessions += 1
-            d.input_tokens += stats.input_tokens
-            d.output_tokens += stats.output_tokens
-            d.cache_write_tokens += stats.cache_write_tokens
-            d.cache_read_tokens += stats.cache_read_tokens
-            d.cost_usd += stats.cost_usd
-
-    return AnalysisResult(
-        all_sessions=filtered,
-        by_project=by_project,
-        by_day=by_day,
-        total_cost_usd=sum(s.cost_usd for s in filtered),
-        total_tokens=sum(s.total_tokens for s in filtered),
-    )
+    """Keep only usage that happened between ``start`` and ``end`` (local days, inclusive)."""
+    clipped = [_clip_session(s, start, end) for s in result.all_sessions]
+    return _aggregate([s for s in clipped if s is not None])
 
 
 def top_wasteful_sessions(result: AnalysisResult, n: int = 10) -> list[SessionStats]:

@@ -191,7 +191,7 @@ def test_build_summary_panel_returns_panel():
 
 def test_build_summary_panel_custom_label():
     result = _make_result()
-    panel = build_summary_panel(result, label="Today")
+    panel = build_summary_panel(result)
     assert isinstance(panel, Panel)
 
 
@@ -203,7 +203,7 @@ def test_build_summary_panel_with_real_data():
         total_cost=0.10,
         total_tokens=1000,
     )
-    panel = build_summary_panel(result, label="All Time")
+    panel = build_summary_panel(result)
     assert isinstance(panel, Panel)
 
 

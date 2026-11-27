@@ -128,9 +128,9 @@ tokenwise export --csv > usage.csv
 
 ## How it works
 
-Claude Code writes JSONL logs to `~/.claude/projects/<project-slug>/<session-id>.jsonl`. Each assistant message includes a `usage` object with `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens`. `tokenwise` parses these, applies current Anthropic pricing, and aggregates the results.
+Claude Code writes JSONL logs to `~/.claude/projects/<project-slug>/<session-id>.jsonl` (plus `<session-id>/subagents/*.jsonl` for subagent runs). Each assistant message includes a `usage` object with `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens`. `tokenwise` parses these, applies current Anthropic pricing per message, and aggregates the results by project and by local calendar day.
 
-Parsed data is cached in `~/.tokenwise/cache.json` (permissions `0o600`) so repeated runs are instant.
+Claude Code logs the same message several times (once per content block, and again when a session is resumed), so `tokenwise` counts each message ID only once.
 
 ---
 

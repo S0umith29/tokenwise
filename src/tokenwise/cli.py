@@ -8,7 +8,14 @@ import click
 from rich.console import Console
 from rich.markup import escape
 
-from .analyzer import AnalysisResult, analyze, filter_by_date_range, top_wasteful_sessions
+from .analyzer import (
+    AnalysisResult,
+    SessionStats,
+    analyze,
+    filter_by_date_range,
+    local_date,
+    top_wasteful_sessions,
+)
 from .dashboard import (
     build_daily_table,
     build_projects_table,
@@ -24,6 +31,11 @@ from .security import assert_no_network_imports
 assert_no_network_imports()
 
 _err = Console(stderr=True)
+
+
+def _by_start_desc(s: SessionStats) -> float:
+    # Sort key that never compares a datetime with a date (TypeError).
+    return s.start_time.timestamp() if s.start_time else float("-inf")
 
 
 def _load() -> AnalysisResult:
@@ -52,7 +64,7 @@ def today() -> None:
     today_date = date.today()
     filtered = filter_by_date_range(result, today_date, today_date)
 
-    console.print(build_summary_panel(filtered, label="Today"))
+    console.print(build_summary_panel(result))
     console.print()
     console.print(build_projects_table(filtered))
 
@@ -64,7 +76,7 @@ def week() -> None:
     start = date.today() - timedelta(days=6)
     filtered = filter_by_date_range(result, start, date.today())
 
-    console.print(build_summary_panel(filtered, label="Last 7 Days"))
+    console.print(build_summary_panel(result))
     console.print()
     console.print(build_daily_table(filtered, days=7))
     console.print()
@@ -91,7 +103,7 @@ def project(name: str) -> None:
 
     for slug, stats in matches.items():
         sessions = [s for s in result.all_sessions if s.project_slug == slug]
-        sessions.sort(key=lambda s: s.start_time or date.min, reverse=True)
+        sessions.sort(key=_by_start_desc, reverse=True)
 
         from rich import box
         from rich.table import Table
@@ -112,7 +124,7 @@ def project(name: str) -> None:
         from .dashboard import _fmt_cost, _fmt_tokens
 
         for s in sessions[:20]:
-            date_str = s.start_time.strftime("%Y-%m-%d %H:%M") if s.start_time else "—"
+            date_str = s.start_time.astimezone().strftime("%Y-%m-%d %H:%M") if s.start_time else "—"
             model_short = escape(s.model.replace("claude-", "").replace("-20", " '"))
             table.add_row(
                 date_str,
@@ -151,11 +163,7 @@ def waste(top: int) -> None:
 def export(as_csv: bool) -> None:
     """Export raw session data."""
     result = _load()
-    sessions = sorted(
-        result.all_sessions,
-        key=lambda s: s.start_time or date.min,
-        reverse=True,
-    )
+    sessions = sorted(result.all_sessions, key=_by_start_desc, reverse=True)
 
     if as_csv:
         writer = csv.writer(sys.stdout)
@@ -176,7 +184,7 @@ def export(as_csv: bool) -> None:
         for s in sessions:
             writer.writerow(
                 [
-                    s.start_time.date() if s.start_time else "",
+                    local_date(s.start_time) if s.start_time else "",
                     s.project_name,
                     s.session_id,
                     s.model,
@@ -201,7 +209,7 @@ def export(as_csv: bool) -> None:
         table.add_column("Cost", justify="right")
         for s in sessions[:50]:
             table.add_row(
-                str(s.start_time.date()) if s.start_time else "—",
+                str(local_date(s.start_time)) if s.start_time else "—",
                 escape(s.project_name),
                 _fmt_tokens(s.total_tokens),
                 _fmt_cost(s.cost_usd),

@@ -23,13 +23,13 @@ def test_get_price_known_model_sonnet():
 
 def test_get_price_known_model_opus():
     price = get_price("claude-opus-4-7")
-    assert price.input == 15.00
-    assert price.output == 75.00
+    assert price.input == 5.00
+    assert price.output == 25.00
 
 
 def test_get_price_known_model_haiku():
     price = get_price("claude-haiku-4-5")
-    assert price.input == 0.80
+    assert price.input == 1.00
 
 
 def test_get_price_known_model_haiku_dated():
@@ -44,17 +44,17 @@ def test_get_price_known_model_haiku_dated():
 
 def test_get_price_prefix_fallback_sonnet():
     price = get_price("claude-sonnet-99-future")
-    assert price == PRICES["claude-sonnet-4-6"]
+    assert price == PRICES["claude-sonnet-5-5"]
 
 
 def test_get_price_prefix_fallback_opus():
     price = get_price("claude-opus-99-future")
-    assert price == PRICES["claude-opus-4-7"]
+    assert price == PRICES["claude-opus-5-5"]
 
 
 def test_get_price_prefix_fallback_haiku():
     price = get_price("claude-haiku-99-future")
-    assert price == PRICES["claude-haiku-4-5"]
+    assert price == PRICES["claude-haiku-5-5"]
 
 
 # ---------------------------------------------------------------------------
@@ -64,12 +64,12 @@ def test_get_price_prefix_fallback_haiku():
 
 def test_get_price_unknown_model_falls_back_to_sonnet():
     price = get_price("some-completely-unknown-model")
-    assert price == PRICES["claude-sonnet-4-6"]
+    assert price == PRICES["claude-sonnet-5-5"]
 
 
 def test_get_price_empty_string_falls_back_to_sonnet():
     price = get_price("")
-    assert price == PRICES["claude-sonnet-4-6"]
+    assert price == PRICES["claude-sonnet-5-5"]
 
 
 # ---------------------------------------------------------------------------
@@ -133,12 +133,12 @@ def test_compute_cost_all_token_types():
 
 def test_compute_cost_opus_model():
     cost = compute_cost("claude-opus-4-7", _MTok, 0, 0, 0)
-    assert abs(cost - 15.00) < 1e-9
+    assert abs(cost - 5.00) < 1e-9
 
 
 def test_compute_cost_unknown_model_uses_sonnet_pricing():
     cost_unknown = compute_cost("mystery-model", _MTok, 0, 0, 0)
-    cost_sonnet = compute_cost("claude-sonnet-4-6", _MTok, 0, 0, 0)
+    cost_sonnet = compute_cost("claude-sonnet-5-5", _MTok, 0, 0, 0)
     assert abs(cost_unknown - cost_sonnet) < 1e-9
 
 
@@ -146,3 +146,50 @@ def test_compute_cost_small_token_count():
     cost = compute_cost("claude-sonnet-4-6", 100, 50, 0, 0)
     expected = 100 * 3.00 / _MTok + 50 * 15.00 / _MTok
     assert abs(cost - expected) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Current models, id variants, long-context tier
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("model", "inp", "out", "cr"),
+    [
+        ("claude-opus-5-5", 4.00, 20.00, 0.20),
+        ("claude-opus-5", 5.00, 25.00, 0.50),
+        ("claude-sonnet-5-5", 2.00, 10.00, 0.10),
+        ("claude-sonnet-5", 2.00, 10.00, 0.20),
+        ("claude-fable-5-2", 8.00, 40.00, 0.20),
+        ("claude-haiku-5-5", 0.10, 0.50, 0.01),
+    ],
+)
+def test_get_price_current_models(model, inp, out, cr):
+    price = get_price(model)
+    assert (price.input, price.output, price.cache_read) == (inp, out, cr)
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("claude-3-5-sonnet-20241022", "claude-3-5-sonnet"),
+        ("claude-opus-4-1-20250805", "claude-opus-4-1"),
+        ("anthropic.claude-opus-5-5", "claude-opus-5-5"),
+        ("claude-sonnet-4-5@20250929", "claude-sonnet-4-5"),
+    ],
+)
+def test_get_price_strips_date_and_platform_prefix(model, expected):
+    assert get_price(model) == PRICES[expected]
+
+
+def test_compute_cost_haiku_5_5_long_context_rate():
+    short = compute_cost("claude-haiku-5-5", 100_000, 0, 0, 0)
+    long = compute_cost("claude-haiku-5-5", 100_001, 0, 0, 0)
+    assert abs(short - 100_000 * 0.10 / _MTok) < 1e-12
+    assert abs(long - 100_001 * 0.50 / _MTok) < 1e-12
+
+
+def test_compute_cost_long_context_counts_cached_prompt():
+    # 10k fresh + 200k cache read = 210k prompt -> long-context rate
+    cost = compute_cost("claude-haiku-5-5", 10_000, 0, 0, 200_000)
+    assert abs(cost - (10_000 * 0.50 + 200_000 * 0.05) / _MTok) < 1e-12
