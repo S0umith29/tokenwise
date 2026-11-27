@@ -9,9 +9,6 @@
 [![Python](https://img.shields.io/pypi/pyversions/tokenwise-cli)](https://pypi.org/project/tokenwise-cli/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-<!-- GIF placeholder -->
-![tokenwise dashboard demo](https://via.placeholder.com/800x400.png?text=tokenwise+dashboard+demo+GIF+here)
-
 ---
 
 ## Security
